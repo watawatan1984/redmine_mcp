@@ -1,0 +1,236 @@
+import type { Config } from "./config.js";
+
+export type RedmineErrorKind =
+  | "auth"
+  | "forbidden"
+  | "not_found"
+  | "validation"
+  | "redirect"
+  | "not_json"
+  | "server"
+  | "timeout"
+  | "network"
+  | "http";
+
+/** An error whose message is safe to show to the model and the user (never contains the API key). */
+export class RedmineError extends Error {
+  readonly kind: RedmineErrorKind;
+  readonly status?: number;
+  readonly errors: string[];
+
+  constructor(kind: RedmineErrorKind, message: string, options: { status?: number; errors?: string[] } = {}) {
+    super(message);
+    this.name = "RedmineError";
+    this.kind = kind;
+    this.status = options.status;
+    this.errors = options.errors ?? [];
+  }
+}
+
+export type QueryValue = string | number | boolean | undefined | null;
+
+export interface RequestOptions {
+  query?: Record<string, QueryValue>;
+  body?: unknown;
+}
+
+export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
+
+export interface CurrentUser {
+  id: number;
+  login?: string;
+  firstname?: string;
+  lastname?: string;
+  admin?: boolean;
+  [key: string]: unknown;
+}
+
+export class RedmineClient {
+  readonly baseUrl: string;
+  private readonly apiKey: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: FetchLike;
+  private currentUser?: Promise<CurrentUser>;
+
+  constructor(config: Pick<Config, "baseUrl" | "apiKey" | "timeoutMs">, fetchImpl: FetchLike = fetch) {
+    this.baseUrl = config.baseUrl;
+    this.apiKey = config.apiKey;
+    this.timeoutMs = config.timeoutMs;
+    this.fetchImpl = fetchImpl;
+  }
+
+  issueUrl(id: number): string {
+    return `${this.baseUrl}/issues/${id}`;
+  }
+
+  /** Remove the API key from any text before it leaves this process. */
+  redact(text: string): string {
+    return this.apiKey ? text.split(this.apiKey).join("[REDACTED]") : text;
+  }
+
+  get<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
+    return this.request<T>("GET", path, { query }) as Promise<T>;
+  }
+
+  post<T>(path: string, body: unknown): Promise<T | undefined> {
+    return this.request<T>("POST", path, { body });
+  }
+
+  put(path: string, body: unknown): Promise<unknown> {
+    return this.request("PUT", path, { body });
+  }
+
+  /**
+   * Checks the key once per process. Redmine treats an unknown key as an anonymous user on most
+   * read endpoints (when login is not required), so without this check a wrong key would quietly
+   * show only public data. /users/current.json returns 401 for an unknown key.
+   */
+  ensureAuthenticated(): Promise<CurrentUser> {
+    if (!this.currentUser) {
+      this.currentUser = this.get<{ user: CurrentUser }>("/users/current.json").then(
+        (r) => {
+          if (!r?.user || typeof r.user.id !== "number") {
+            throw new RedmineError("not_json", "Redmine から想定外の応答がありました (/users/current.json)。REDMINE_URL を確認してください。");
+          }
+          return r.user;
+        },
+        (err: unknown) => {
+          this.currentUser = undefined;
+          throw err;
+        },
+      );
+    }
+    return this.currentUser;
+  }
+
+  async request<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, options: RequestOptions = {}): Promise<T | undefined> {
+    const url = new URL(`${this.baseUrl}${path}`);
+    for (const [key, value] of Object.entries(options.query ?? {})) {
+      if (value === undefined || value === null || value === "") continue;
+      url.searchParams.set(key, String(value));
+    }
+    const shownPath = `${method} ${url.pathname}`;
+
+    const headers: Record<string, string> = {
+      "X-Redmine-API-Key": this.apiKey,
+      Accept: "application/json",
+    };
+    let body: string | undefined;
+    if (options.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(options.body);
+    }
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, {
+        method,
+        headers,
+        body,
+        // Never follow redirects: a redirect can turn POST into GET (the write silently does not
+        // happen) and would send the API key header to whatever host the Location points to.
+        redirect: "manual",
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (err) {
+      const e = err as { name?: string; message?: string; cause?: { code?: string; message?: string } };
+      if (e?.name === "TimeoutError" || e?.name === "AbortError") {
+        const unsure = method === "GET" ? "" : " 書き込みは Redmine 側で反映済みの可能性があります。繰り返す前に課題を取得して確かめてください。";
+        throw new RedmineError("timeout", `Redmine が ${this.timeoutMs / 1000} 秒以内に応答しませんでした (${shownPath})。REDMINE_URL とネットワークを確認してください。${unsure}`);
+      }
+      const detail = e?.cause?.code ?? e?.cause?.message ?? e?.message ?? String(err);
+      const certHint = /CERT|SSL|TLS|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(String(detail))
+        ? " 社内CAや自己署名の証明書なら、その CA 証明書のパスを NODE_EXTRA_CA_CERTS に設定してください。"
+        : "";
+      throw new RedmineError("network", this.redact(`Redmine に接続できませんでした (${shownPath}): ${detail}。REDMINE_URL を確認してください。${certHint}`));
+    }
+
+    const text = await res.text();
+    const contentType = res.headers.get("content-type") ?? "";
+    const isJson = contentType.includes("json");
+    let parsed: unknown;
+    if (text && isJson) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+    }
+
+    if ((res.status >= 300 && res.status < 400) || res.type === "opaqueredirect") {
+      const location = res.headers.get("location");
+      let hint = "";
+      if (location) {
+        try {
+          const to = new URL(location, url);
+          if (to.protocol === "https:" && url.protocol === "http:") {
+            hint = ` https:// へ転送されています。REDMINE_URL を https:// で始めてください。`;
+          } else if (/\/login\b/.test(to.pathname)) {
+            hint = " ログイン画面へ転送されています。APIキーが届いていないか、REST API が無効の可能性があります。";
+          } else {
+            hint = ` 転送先: ${to.origin}${to.pathname}。REDMINE_URL を転送先に合わせてください。`;
+          }
+        } catch {
+          // ignore unparsable Location
+        }
+      }
+      throw new RedmineError("redirect", `Redmine がリダイレクトを返しました (${res.status}, ${shownPath})。安全のため転送には従いません。${hint}`, { status: res.status });
+    }
+
+    const errors = extractErrors(parsed);
+    const errorSuffix = errors.length > 0 ? `: ${errors.join(" / ")}` : "";
+
+    if (res.ok) {
+      if (!text.trim()) return undefined; // 204 No Content (PUT) or empty 200
+      if (!isJson || parsed === undefined) {
+        throw new RedmineError(
+          "not_json",
+          `Redmine の JSON API ではない応答が返りました (${res.status}, ${shownPath}, ${contentType || "content-type なし"})。REDMINE_URL が Redmine のトップ (例: https://redmine.example.com) を指しているか確認してください。`,
+          { status: res.status },
+        );
+      }
+      return parsed as T;
+    }
+
+    switch (res.status) {
+      case 401:
+        throw new RedmineError(
+          "auth",
+          `認証に失敗しました (401, ${shownPath})。REDMINE_API_KEY が正しいか、Redmine の 管理 > 設定 > API で「RESTによるWebサービスを有効にする」がオンか確認してください。`,
+          { status: 401, errors },
+        );
+      case 403:
+        throw new RedmineError(
+          "forbidden",
+          `権限がありません (403, ${shownPath})${errorSuffix}。このAPIキーのユーザーにその操作の権限があるか確認してください。REST API が無効な場合もこの応答になります。`,
+          { status: 403, errors },
+        );
+      case 404:
+        throw new RedmineError(
+          "not_found",
+          `見つかりません (404, ${shownPath})。ID が正しいか、このユーザーから見えるか確認してください。${isJson ? "" : "REDMINE_URL が正しいかも確認してください。"}`,
+          { status: 404, errors },
+        );
+      case 422:
+        throw new RedmineError("validation", `Redmine が入力を受け付けませんでした (422, ${shownPath})${errorSuffix || ": 理由は返されませんでした"}`, {
+          status: 422,
+          errors,
+        });
+      default:
+        if (res.status >= 500) {
+          throw new RedmineError("server", `Redmine 側でエラーが起きました (${res.status}, ${shownPath})${errorSuffix}`, { status: res.status, errors });
+        }
+        throw new RedmineError("http", `Redmine がエラーを返しました (${res.status}, ${shownPath})${errorSuffix}`, { status: res.status, errors });
+    }
+  }
+}
+
+function extractErrors(parsed: unknown): string[] {
+  if (!parsed || typeof parsed !== "object") return [];
+  const raw = (parsed as { errors?: unknown }).errors;
+  if (Array.isArray(raw)) {
+    return raw.flatMap((e) => (Array.isArray(e) ? [e.join(" ")] : [String(e)])).filter(Boolean);
+  }
+  if (typeof raw === "string") return [raw];
+  return [];
+}

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=high
+
+  real-redmine:
+    name: Real Redmine 6
+    runs-on: ubuntu-latest
+    services:
+      redmine:
+        image: redmine:6
+        ports:
+          - 3000:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Wait for Redmine
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf -o /dev/null http://localhost:3000/; then echo up; exit 0; fi
+            sleep 3
+          done
+          echo "Redmine did not start"; exit 1
+      - name: Enable REST API and create a test project
+        run: |
+          docker cp test/real/setup-redmine.rb ${{ job.services.redmine.id }}:/tmp/setup-redmine.rb
+          docker exec -e RAILS_ENV=production ${{ job.services.redmine.id }} bin/rails runner /tmp/setup-redmine.rb
+          docker exec ${{ job.services.redmine.id }} cat /tmp/redmine-keys > /tmp/keys
+          ADMIN_KEY=$(sed -n 1p /tmp/keys); LIMITED_KEY=$(sed -n 2p /tmp/keys)
+          echo "::add-mask::$ADMIN_KEY"; echo "::add-mask::$LIMITED_KEY"
+          echo "REDMINE_API_KEY=$ADMIN_KEY" >> "$GITHUB_ENV"
+          echo "REDMINE_TEST_LIMITED_API_KEY=$LIMITED_KEY" >> "$GITHUB_ENV"
+          rm /tmp/keys
+      - name: Run tests against Redmine
+        env:
+          REDMINE_URL: http://localhost:3000
+          REDMINE_TEST_PROJECT: mcp-test
+        run: npm run test:real
