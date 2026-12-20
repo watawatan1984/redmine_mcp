@@ -9,8 +9,8 @@ export interface Connected {
   close: () => Promise<void>;
 }
 
-export async function connect(baseUrl: string, apiKey: string, timeoutMs = 5000): Promise<Connected> {
-  const redmine = new RedmineClient({ baseUrl, apiKey, timeoutMs });
+export async function connect(baseUrl: string, apiKey: string, timeoutMs = 5000, extraHeaders: Record<string, string> = {}): Promise<Connected> {
+  const redmine = new RedmineClient({ baseUrl, apiKey, timeoutMs, extraHeaders });
   const server = createServer(redmine);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "0.0.0" });

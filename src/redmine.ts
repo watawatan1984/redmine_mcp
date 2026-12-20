@@ -1,5 +1,9 @@
 import type { Config } from "./config.js";
 
+const USER_AGENT = "redmine-mcp/0.2.0";
+/** Header values shorter than this are not scrubbed from output (they would mangle ordinary text). */
+const MIN_SECRET_LENGTH = 6;
+
 export type RedmineErrorKind =
   | "auth"
   | "forbidden"
@@ -49,13 +53,23 @@ export class RedmineClient {
   readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly timeoutMs: number;
+  private readonly extraHeaders: Record<string, string>;
+  private readonly secrets: string[];
   private readonly fetchImpl: FetchLike;
   private currentUser?: Promise<CurrentUser>;
 
-  constructor(config: Pick<Config, "baseUrl" | "apiKey" | "timeoutMs">, fetchImpl: FetchLike = fetch) {
+  constructor(
+    config: Pick<Config, "baseUrl" | "apiKey" | "timeoutMs"> & Partial<Pick<Config, "extraHeaders">>,
+    fetchImpl: FetchLike = fetch,
+  ) {
     this.baseUrl = config.baseUrl;
     this.apiKey = config.apiKey;
     this.timeoutMs = config.timeoutMs;
+    this.extraHeaders = { ...(config.extraHeaders ?? {}) };
+    // Longest first, so a secret that contains another is scrubbed whole.
+    this.secrets = [config.apiKey, ...Object.values(this.extraHeaders).filter((v) => v.length >= MIN_SECRET_LENGTH)]
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
     this.fetchImpl = fetchImpl;
   }
 
@@ -63,9 +77,11 @@ export class RedmineClient {
     return `${this.baseUrl}/issues/${id}`;
   }
 
-  /** Remove the API key from any text before it leaves this process. */
+  /** Remove the API key and extra header values from any text before it leaves this process. */
   redact(text: string): string {
-    return this.apiKey ? text.split(this.apiKey).join("[REDACTED]") : text;
+    let out = text;
+    for (const secret of this.secrets) out = out.split(secret).join("[REDACTED]");
+    return out;
   }
 
   get<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
@@ -111,7 +127,10 @@ export class RedmineClient {
     }
     const shownPath = `${method} ${url.pathname}`;
 
+    const hasUserAgent = Object.keys(this.extraHeaders).some((k) => k.toLowerCase() === "user-agent");
     const headers: Record<string, string> = {
+      ...(hasUserAgent ? {} : { "User-Agent": USER_AGENT }),
+      ...this.extraHeaders,
       "X-Redmine-API-Key": this.apiKey,
       Accept: "application/json",
     };
@@ -163,7 +182,11 @@ export class RedmineClient {
       if (location) {
         try {
           const to = new URL(location, url);
-          if (to.protocol === "https:" && url.protocol === "http:") {
+          if (to.hostname.endsWith(".cloudflareaccess.com")) {
+            hint = this.extraHeaders["CF-Access-Client-Id"]
+              ? " Cloudflare Access のログイン画面へ転送されています。CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET のサービストークンが正しいか、Access のポリシーでそのトークンが許可 (Service Auth) されているか確認してください。"
+              : " Cloudflare Access のログイン画面へ転送されています。この Redmine は Access で守られているので、CF_ACCESS_CLIENT_ID と CF_ACCESS_CLIENT_SECRET にサービストークンを設定してください。";
+          } else if (to.protocol === "https:" && url.protocol === "http:") {
             hint = ` https:// へ転送されています。REDMINE_URL を https:// で始めてください。`;
           } else if (/\/login\b/.test(to.pathname)) {
             hint = " ログイン画面へ転送されています。APIキーが届いていないか、REST API が無効の可能性があります。";
@@ -179,6 +202,7 @@ export class RedmineClient {
 
     const errors = extractErrors(parsed);
     const errorSuffix = errors.length > 0 ? `: ${errors.join(" / ")}` : "";
+    const cloudflareHint = isJson ? "" : this.cloudflareHint(res);
 
     if (res.ok) {
       if (!text.trim()) return undefined; // 204 No Content (PUT) or empty 200
@@ -196,13 +220,17 @@ export class RedmineClient {
       case 401:
         throw new RedmineError(
           "auth",
-          `認証に失敗しました (401, ${shownPath})。REDMINE_API_KEY が正しいか、Redmine の 管理 > 設定 > API で「RESTによるWebサービスを有効にする」がオンか確認してください。`,
+          cloudflareHint
+            ? `Redmine に届く前に Cloudflare が拒否しました (401, ${shownPath})。${cloudflareHint}`
+            : `認証に失敗しました (401, ${shownPath})。REDMINE_API_KEY が正しいか、Redmine の 管理 > 設定 > API で「RESTによるWebサービスを有効にする」がオンか確認してください。`,
           { status: 401, errors },
         );
       case 403:
         throw new RedmineError(
           "forbidden",
-          `権限がありません (403, ${shownPath})${errorSuffix}。このAPIキーのユーザーにその操作の権限があるか確認してください。REST API が無効な場合もこの応答になります。`,
+          cloudflareHint
+            ? `Redmine に届く前に Cloudflare が拒否しました (403, ${shownPath})。${cloudflareHint}`
+            : `権限がありません (403, ${shownPath})${errorSuffix}。このAPIキーのユーザーにその操作の権限があるか確認してください。REST API が無効な場合もこの応答になります。`,
           { status: 403, errors },
         );
       case 404:
@@ -222,6 +250,18 @@ export class RedmineClient {
         }
         throw new RedmineError("http", `Redmine がエラーを返しました (${res.status}, ${shownPath})${errorSuffix}`, { status: res.status, errors });
     }
+  }
+
+  /** A 401/403 page from Cloudflare (Access or WAF), not from Redmine. Empty when it is Redmine's own answer. */
+  private cloudflareHint(res: Response): string {
+    const fromCloudflare = res.headers.has("cf-ray") || /cloudflare/i.test(res.headers.get("server") ?? "");
+    if (!fromCloudflare) return "";
+    if (res.headers.get("cf-mitigated") === "challenge") {
+      return "Cloudflare のボット対策 (チャレンジ) で止められています。Cloudflare の WAF やボット対策で、この接続 (サービストークンや送信元) を除外してください。";
+    }
+    return this.extraHeaders["CF-Access-Client-Id"]
+      ? "Cloudflare Access のサービストークン (CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET) が違うか、Access のポリシーで許可されていない可能性があります。"
+      : "この Redmine が Cloudflare Access で守られているなら、CF_ACCESS_CLIENT_ID と CF_ACCESS_CLIENT_SECRET にサービストークンを設定してください。";
   }
 }
 

@@ -73,3 +73,75 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ REDMINE_URL: "https://r.example.com", REDMINE_API_KEY: KEY, REDMINE_TIMEOUT_MS: "10" })).toThrow("REDMINE_TIMEOUT_MS");
   });
 });
+
+describe("extra headers", () => {
+  const base = { REDMINE_URL: "https://redmine.example.com", REDMINE_API_KEY: KEY };
+  const ID = "0123456789abcdef.access";
+  const SECRET = "s3cr3t-value-0123456789abcdef";
+
+  it("has no extra headers by default", () => {
+    expect(loadConfig(base).extraHeaders).toEqual({});
+  });
+
+  it("turns CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET into Cloudflare Access headers", () => {
+    const c = loadConfig({ ...base, CF_ACCESS_CLIENT_ID: ` ${ID} `, CF_ACCESS_CLIENT_SECRET: SECRET });
+    expect(c.extraHeaders).toEqual({ "CF-Access-Client-Id": ID, "CF-Access-Client-Secret": SECRET });
+    expect(c.warnings).toEqual([]);
+  });
+
+  it.each([
+    [{ CF_ACCESS_CLIENT_ID: ID }, "CF_ACCESS_CLIENT_SECRET がありません"],
+    [{ CF_ACCESS_CLIENT_SECRET: SECRET }, "CF_ACCESS_CLIENT_ID がありません"],
+  ])("needs both Cloudflare variables (%o)", (env, expected) => {
+    expect(() => loadConfig({ ...base, ...env })).toThrow(expected);
+  });
+
+  it("warns when the Client ID does not look like one (swapped with the secret), without showing either", () => {
+    const c = loadConfig({ ...base, CF_ACCESS_CLIENT_ID: SECRET, CF_ACCESS_CLIENT_SECRET: ID });
+    expect(c.warnings.join("\n")).toContain("取り違え");
+    expect(c.warnings.join("\n")).not.toContain(SECRET);
+    expect(c.warnings.join("\n")).not.toContain(ID);
+  });
+
+  it("reads REDMINE_EXTRA_HEADERS as a JSON object", () => {
+    const c = loadConfig({ ...base, REDMINE_EXTRA_HEADERS: JSON.stringify({ "X-Proxy-Token": "abcdefgh", "User-Agent": "my-client/1.0" }) });
+    expect(c.extraHeaders).toEqual({ "X-Proxy-Token": "abcdefgh", "User-Agent": "my-client/1.0" });
+  });
+
+  it.each([
+    ["{not json", "JSON のオブジェクト"],
+    ['["a"]', "JSON のオブジェクト"],
+    ['"text"', "JSON のオブジェクト"],
+    ['{"X-A": 1}', "文字列"],
+    ['{"X-Redmine-API-Key": "abcdefgh"}', "REDMINE_API_KEY で渡します"],
+    ['{"Host": "evil.example.com"}', "指定できません"],
+    ['{"Content-Type": "text/plain"}', "指定できません"],
+    ['{"Bad Name": "v"}', "使えない文字"],
+    ['{"X-A": ""}', "値が空"],
+    ['{"X-A": "a\\r\\nX-Injected: 1"}', "制御文字"],
+    ['{"X-A": "全角の値"}', "送れない文字"],
+  ])("rejects REDMINE_EXTRA_HEADERS=%s", (raw, expected) => {
+    expect(() => loadConfig({ ...base, REDMINE_EXTRA_HEADERS: raw })).toThrow(expected);
+  });
+
+  it("rejects the same header from two places, case-insensitively", () => {
+    expect(() =>
+      loadConfig({ ...base, CF_ACCESS_CLIENT_ID: ID, CF_ACCESS_CLIENT_SECRET: SECRET, REDMINE_EXTRA_HEADERS: '{"cf-access-client-id":"other.access"}' }),
+    ).toThrow("両方");
+  });
+
+  it("never puts a header value in an error message", () => {
+    const secret = "very-secret-value-全角";
+    try {
+      loadConfig({ ...base, REDMINE_EXTRA_HEADERS: JSON.stringify({ "X-A": secret }) });
+      expect.unreachable();
+    } catch (err) {
+      expect((err as Error).message).not.toContain(secret);
+    }
+  });
+
+  it("warns when the headers would go over plain http to a remote host", () => {
+    const c = loadConfig({ REDMINE_URL: "http://redmine.example.com", REDMINE_API_KEY: KEY, CF_ACCESS_CLIENT_ID: ID, CF_ACCESS_CLIENT_SECRET: SECRET });
+    expect(c.warnings.some((w) => w.includes("追加ヘッダー"))).toBe(true);
+  });
+});

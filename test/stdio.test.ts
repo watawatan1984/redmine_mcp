@@ -47,6 +47,45 @@ describe("built server over stdio (needs npm run build; npm test runs it first)"
     expect(stderr).not.toContain(API_KEY);
   });
 
+  it("sends the Cloudflare Access headers from CF_ACCESS_* and logs only their names", async () => {
+    const id = "0123abcd.access";
+    const secret = "stdio-cf-secret-0123456789";
+    fake.options.cloudflareAccess = { "CF-Access-Client-Id": id, "CF-Access-Client-Secret": secret };
+    let stderr = "";
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [entry],
+      env: { PATH: process.env.PATH ?? "", REDMINE_URL: fake.baseUrl, REDMINE_API_KEY: API_KEY, CF_ACCESS_CLIENT_ID: id, CF_ACCESS_CLIENT_SECRET: secret },
+      stderr: "pipe",
+    });
+    transport.stderr?.on("data", (c) => (stderr += String(c)));
+    const client = new Client({ name: "stdio-test", version: "0.0.0" });
+    await client.connect(transport);
+    try {
+      const r = (await client.callTool({ name: "redmine_get_current_user", arguments: {} })) as { content: { text: string }[]; isError?: boolean };
+      expect(r.isError, r.content[0]!.text).toBeFalsy();
+      expect(r.content[0]!.text).not.toContain(secret);
+    } finally {
+      await client.close();
+      fake.options.cloudflareAccess = undefined;
+    }
+    expect(stderr).toContain("CF-Access-Client-Id, CF-Access-Client-Secret");
+    expect(stderr).not.toContain(secret);
+    expect(stderr).not.toContain(id);
+  });
+
+  it("exits at once without showing a value when REDMINE_EXTRA_HEADERS is broken", () => {
+    const r = spawnSync(process.execPath, [entry], {
+      env: { PATH: process.env.PATH ?? "", REDMINE_URL: fake.baseUrl, REDMINE_API_KEY: API_KEY, REDMINE_EXTRA_HEADERS: '{"X-A":"secret-全角"}' },
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("REDMINE_EXTRA_HEADERS");
+    expect(r.stderr).not.toContain("secret-全角");
+  });
+
   it("exits at once with a clear message when the variables are missing", () => {
     const r = spawnSync(process.execPath, [entry], { env: { PATH: process.env.PATH ?? "" }, encoding: "utf8", timeout: 10_000 });
     expect(r.status).toBe(1);

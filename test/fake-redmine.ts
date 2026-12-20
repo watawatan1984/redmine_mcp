@@ -52,10 +52,16 @@ export interface FakeOptions {
   failPath?: string;
   /** Return 403 for this path. */
   forbidPath?: string;
+  /**
+   * Act like Cloudflare Access in front of Redmine: without these headers, redirect to the Access
+   * login; with wrong values, answer 403 with Cloudflare's HTML page.
+   */
+  cloudflareAccess?: Record<string, string>;
 }
 
 export class FakeRedmine {
   readonly requests: RecordedRequest[] = [];
+  readonly rawHeaders: Record<string, string | string[] | undefined>[] = [];
   options: FakeOptions = {};
   private server?: Server;
   baseUrl = "";
@@ -160,6 +166,22 @@ export class FakeRedmine {
     }
     const apiKey = req.headers["x-redmine-api-key"] as string | undefined;
     this.requests.push({ method: req.method ?? "GET", path: url.pathname, query: url.searchParams, apiKey, body });
+    this.rawHeaders.push({ ...req.headers });
+
+    const access = this.options.cloudflareAccess;
+    if (access) {
+      const sent = Object.keys(access).map((k) => req.headers[k.toLowerCase()]);
+      if (sent.every((v) => v === undefined)) {
+        res.writeHead(302, { Location: "https://team.cloudflareaccess.com/cdn-cgi/access/login/redmine.example.com?kid=x", "CF-Ray": "abc-NRT", Server: "cloudflare" });
+        res.end();
+        return;
+      }
+      if (Object.entries(access).some(([k, v]) => req.headers[k.toLowerCase()] !== v)) {
+        res.writeHead(403, { "Content-Type": "text/html", "CF-Ray": "abc-NRT", Server: "cloudflare" });
+        res.end("<html><title>Forbidden</title><body>Cloudflare Access</body></html>");
+        return;
+      }
+    }
 
     if (this.options.delayMs) await new Promise((r) => setTimeout(r, this.options.delayMs));
     if (this.options.redirectTo) {
