@@ -50,8 +50,30 @@ npm run build
 | `REDMINE_URL` | はい | Redmine のトップのURL。例: `https://redmine.example.com`、サブディレクトリなら `https://example.com/redmine` |
 | `REDMINE_API_KEY` | はい | APIアクセスキー |
 | `REDMINE_TIMEOUT_MS` | いいえ | 1回のリクエストの待ち時間 (ミリ秒)。既定 30000 |
+| `CF_ACCESS_CLIENT_ID` | いいえ | Cloudflare Access のサービストークンの Client ID (`….access`)。`CF_ACCESS_CLIENT_SECRET` と2つそろえて設定 |
+| `CF_ACCESS_CLIENT_SECRET` | いいえ | Cloudflare Access のサービストークンの Client Secret |
+| `REDMINE_EXTRA_HEADERS` | いいえ | ほかに付けたいヘッダーを JSON で。例: `{"X-Proxy-Token":"…"}` |
 
 どちらかが無いと、起動時にすぐ止まって理由を表示します。キーが間違っているときは、最初のツール呼び出しで 401 のエラーを返します (Redmine は間違ったキーでも公開プロジェクトなら匿名で読めてしまうので、起動後に一度キーを確認しています)。
+
+### Cloudflare Access の後ろにある Redmine
+
+Redmine を Cloudflare Access で守っている場合は、サービストークンを2つの環境変数で渡します (karumi の `.ai/redmine.sh` と同じ名前です)。
+
+```sh
+export REDMINE_URL=https://redmine.example.com   # Access 越しの URL
+export REDMINE_API_KEY=…
+export CF_ACCESS_CLIENT_ID=….access
+export CF_ACCESS_CLIENT_SECRET=…
+```
+
+すべてのリクエストに `CF-Access-Client-Id` と `CF-Access-Client-Secret` のヘッダーが付きます。Access のアプリケーションには、そのサービストークンを許可する「Service Auth」のポリシーが必要です。
+
+Access 以外のプロキシなどで別のヘッダーが必要なときは `REDMINE_EXTRA_HEADERS` に JSON で書きます。`X-Redmine-API-Key`・`Host`・`Content-Type` など、このサーバーが自分で付けるヘッダーは指定できません。`User-Agent` は指定すると既定の `redmine-mcp/バージョン` の代わりに使われます。
+
+追加ヘッダーの値も秘密として扱います。起動時のログにはヘッダー名だけを出し、値はエラーやツールの出力から消します。設定の間違いを知らせるときも、値は表示しません。
+
+以下の Claude Code と Codex の設定では、`env` や `env_vars` に `CF_ACCESS_CLIENT_ID` と `CF_ACCESS_CLIENT_SECRET` も足してください。
 
 ### Claude Code
 
@@ -102,6 +124,8 @@ env_vars = ["REDMINE_URL", "REDMINE_API_KEY"]
 
 エラーの文面に原因と確認する場所が入ります。よくあるもの:
 
+- **Cloudflare Access のログイン画面へ転送:** サービストークンが設定されていないか、違う。`CF_ACCESS_CLIENT_ID` と `CF_ACCESS_CLIENT_SECRET` を確認
+- **Redmine に届く前に Cloudflare が拒否:** トークンが Access のポリシーで許可されていないか、WAF やボット対策で止められている
 - **401:** キーが違う、または REST API がオフ
 - **403:** そのユーザーに権限がない
 - **リダイレクト:** `http://` で設定していて `https://` に転送されている、など。安全のため転送には従わないので、`REDMINE_URL` を転送先に合わせてください (転送に従うと、POST が GET に変わって書き込みが消えたり、キーが別のホストに送られたりするためです)
@@ -109,7 +133,7 @@ env_vars = ["REDMINE_URL", "REDMINE_API_KEY"]
 - **証明書のエラー:** 社内CAや自己署名の証明書なら、CA 証明書のファイルを `NODE_EXTRA_CA_CERTS` に設定
 - **社内プロキシ経由:** Node.js は `HTTPS_PROXY` を既定では使いません。`NODE_USE_ENV_PROXY=1` も設定してください (この変数に対応した新しめの Node.js が必要です)
 
-キーはヘッダー (`X-Redmine-API-Key`) でだけ送り、URL・ログ・ツールの出力には出しません。
+キーと追加ヘッダーの値はヘッダーでだけ送り、URL・ログ・ツールの出力には出しません。
 
 ## 開発
 

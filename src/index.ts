@@ -21,7 +21,10 @@ async function main(): Promise<void> {
   const client = new RedmineClient(config);
   const server = createServer(client);
   await server.connect(new StdioServerTransport());
-  process.stderr.write(`[${SERVER_NAME}] 起動しました: ${config.baseUrl}\n`);
+  const extra = Object.keys(config.extraHeaders);
+  // Header names only: the values are secrets.
+  const extraNote = extra.length > 0 ? ` (追加ヘッダー: ${extra.join(", ")})` : "";
+  process.stderr.write(`[${SERVER_NAME}] 起動しました: ${config.baseUrl}${extraNote}\n`);
 }
 
 main().catch((err: unknown) => {

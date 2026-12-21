@@ -191,3 +191,68 @@ describe("RedmineClient TLS hint", () => {
     expect(err.message).toContain("NODE_EXTRA_CA_CERTS");
   });
 });
+
+describe("RedmineClient extra headers", () => {
+  const EXTRA = { "CF-Access-Client-Id": "abc.access", "CF-Access-Client-Secret": "cf-secret-0123456789" };
+
+  it("sends extra headers and a default User-Agent", async () => {
+    const base = await serve((_req, res) => json(res, 200, {}));
+    await new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000, extraHeaders: EXTRA }).get("/projects.json");
+    expect(seen[0]!.headers["cf-access-client-id"]).toBe("abc.access");
+    expect(seen[0]!.headers["cf-access-client-secret"]).toBe("cf-secret-0123456789");
+    expect(seen[0]!.headers["user-agent"]).toMatch(/^redmine-mcp\//);
+    expect(seen[0]!.headers["x-redmine-api-key"]).toBe(KEY);
+  });
+
+  it("lets an extra User-Agent replace the default", async () => {
+    const base = await serve((_req, res) => json(res, 200, {}));
+    await new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000, extraHeaders: { "user-agent": "my-client/1.0" } }).get("/projects.json");
+    expect(seen[0]!.headers["user-agent"]).toBe("my-client/1.0");
+  });
+
+  it("scrubs header values from text, but not short ones", () => {
+    const c = new RedmineClient({ baseUrl: "http://x", apiKey: KEY, timeoutMs: 5000, extraHeaders: { ...EXTRA, "X-Short": "ab" } });
+    expect(c.redact("id abc.access / secret cf-secret-0123456789 / ab")).toBe("id [REDACTED] / secret [REDACTED] / ab");
+  });
+
+  it("explains a redirect to the Cloudflare Access login, and does not follow it", async () => {
+    const base = await serve((_req, res) => {
+      res.writeHead(302, { Location: "https://team.cloudflareaccess.com/cdn-cgi/access/login/r.example.com", "CF-Ray": "x" });
+      res.end();
+    });
+    const without = await expectError(new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000 }).get("/projects.json"));
+    expect(without.message).toContain("CF_ACCESS_CLIENT_ID と CF_ACCESS_CLIENT_SECRET にサービストークンを設定");
+    const withToken = await expectError(new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000, extraHeaders: EXTRA }).get("/projects.json"));
+    expect(withToken.message).toContain("サービストークンが正しいか");
+    expect(withToken.message).not.toContain("cf-secret-0123456789");
+    expect(seen).toHaveLength(2);
+  });
+
+  it("tells Cloudflare's own 403 page apart from Redmine's 403", async () => {
+    let fromCloudflare = true;
+    const base = await serve((_req, res) => {
+      if (fromCloudflare) {
+        res.writeHead(403, { "Content-Type": "text/html", "CF-Ray": "x", Server: "cloudflare" });
+        res.end("<html>Forbidden</html>");
+      } else {
+        res.writeHead(403, { "Content-Type": "application/json", "CF-Ray": "x", Server: "cloudflare" });
+        res.end(JSON.stringify({ errors: ["You are not authorized"] }));
+      }
+    });
+    const c = new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000, extraHeaders: EXTRA });
+    expect((await expectError(c.get("/x.json"))).message).toContain("Redmine に届く前に Cloudflare が拒否");
+    fromCloudflare = false;
+    const redmine403 = await expectError(c.get("/x.json"));
+    expect(redmine403.message).toContain("権限がありません");
+    expect(redmine403.message).not.toContain("Cloudflare");
+  });
+
+  it("recognises a Cloudflare bot challenge", async () => {
+    const base = await serve((_req, res) => {
+      res.writeHead(403, { "Content-Type": "text/html", "CF-Ray": "x", "cf-mitigated": "challenge" });
+      res.end("<html>Just a moment...</html>");
+    });
+    const err = await expectError(new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000 }).get("/x.json"));
+    expect(err.message).toContain("ボット対策");
+  });
+});

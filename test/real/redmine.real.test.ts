@@ -19,7 +19,7 @@ const stamp = new Date().toISOString();
 
 let mcp: Connected;
 beforeAll(async () => {
-  mcp = await connect(config.baseUrl, config.apiKey, config.timeoutMs);
+  mcp = await connect(config.baseUrl, config.apiKey, config.timeoutMs, config.extraHeaders);
 });
 afterAll(async () => {
   await mcp.close();
@@ -37,7 +37,7 @@ describe("real Redmine", () => {
   });
 
   it("rejects a wrong key instead of reading as anonymous", async () => {
-    const bad = await connect(config.baseUrl, "0000000000000000000000000000000000000000", config.timeoutMs);
+    const bad = await connect(config.baseUrl, "0000000000000000000000000000000000000000", config.timeoutMs, config.extraHeaders);
     const r = await bad.call("redmine_list_issues", {});
     await bad.close();
     expect(r.isError).toBe(true);
@@ -122,7 +122,7 @@ describe("real Redmine", () => {
   });
 
   it.skipIf(!process.env.REDMINE_TEST_LIMITED_API_KEY)("warns when the role may not set the status on create", async () => {
-    const limited = await connect(config.baseUrl, process.env.REDMINE_TEST_LIMITED_API_KEY!, config.timeoutMs);
+    const limited = await connect(config.baseUrl, process.env.REDMINE_TEST_LIMITED_API_KEY!, config.timeoutMs, config.extraHeaders);
     const closed = statuses.find((s) => s.is_closed)!;
     const r = await limited.call("redmine_create_issue", { project, subject: `redmine-mcp workflow test ${stamp}`, status: closed.name });
     await limited.close();

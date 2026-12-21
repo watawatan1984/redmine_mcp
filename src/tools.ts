@@ -6,7 +6,7 @@ import { RedmineClient, RedmineError } from "./redmine.js";
 import { ResolveError, Resolver } from "./resolve.js";
 
 export const SERVER_NAME = "redmine-mcp";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.2.0";
 
 const INSTRUCTIONS = `Redmine の課題を扱うツールです。
 - プロジェクト・トラッカー・ステータス・優先度・担当者は ID でも名前でも指定できます (名前は redmine_get_metadata / redmine_list_projects / redmine_list_project_members で確認できます)。

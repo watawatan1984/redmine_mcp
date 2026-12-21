@@ -64,3 +64,9 @@ jobs:
           REDMINE_URL: http://localhost:3000
           REDMINE_TEST_PROJECT: mcp-test
         run: npm run test:real
+      - name: Run tests against Redmine with extra headers set
+        env:
+          REDMINE_URL: http://localhost:3000
+          REDMINE_TEST_PROJECT: mcp-test
+          REDMINE_EXTRA_HEADERS: '{"X-Test-Header":"ci-extra-header-value"}'
+        run: npm run test:real

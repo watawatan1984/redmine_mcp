@@ -379,3 +379,42 @@ describe("key handling", () => {
     for (const o of outputs) expect(o.text).not.toContain(API_KEY);
   });
 });
+
+describe("Redmine behind Cloudflare Access", () => {
+  const TOKEN = { "CF-Access-Client-Id": "0123abcd.access", "CF-Access-Client-Secret": "cf-secret-value-0123456789" };
+
+  it("works with the service-token headers and never shows them", async () => {
+    fake.options.cloudflareAccess = TOKEN;
+    const through = await connect(fake.baseUrl, API_KEY, 5000, TOKEN);
+    fake.seedIssue({ subject: `秘密 ${TOKEN["CF-Access-Client-Secret"]} を含む件名` });
+    const list = await through.call("redmine_list_issues", {});
+    const created = await through.call("redmine_create_issue", { project: 1, subject: "Access 越しの作成" });
+    await through.close();
+    expect(list.isError, list.text).toBe(false);
+    expect(created.isError, created.text).toBe(false);
+    for (const r of [list, created]) {
+      expect(r.text).not.toContain(TOKEN["CF-Access-Client-Secret"]);
+      expect(r.text).not.toContain(TOKEN["CF-Access-Client-Id"]);
+    }
+    expect(fake.rawHeaders.every((h) => h["cf-access-client-secret"] === TOKEN["CF-Access-Client-Secret"])).toBe(true);
+  });
+
+  it("explains a missing token", async () => {
+    fake.options.cloudflareAccess = TOKEN;
+    const r = await mcp.call("redmine_list_projects", {});
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("Cloudflare Access");
+    expect(r.text).toContain("CF_ACCESS_CLIENT_ID");
+  });
+
+  it("explains a wrong token without showing it", async () => {
+    fake.options.cloudflareAccess = TOKEN;
+    const wrong = { ...TOKEN, "CF-Access-Client-Secret": "wrong-secret-0123456789" };
+    const c = await connect(fake.baseUrl, API_KEY, 5000, wrong);
+    const r = await c.call("redmine_list_projects", {});
+    await c.close();
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("Cloudflare が拒否");
+    expect(r.text).not.toContain("wrong-secret-0123456789");
+  });
+});
