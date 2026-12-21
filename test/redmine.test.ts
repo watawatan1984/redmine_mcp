@@ -256,3 +256,33 @@ describe("RedmineClient extra headers", () => {
     expect(err.message).toContain("ボット対策");
   });
 });
+
+describe("RedmineClient: Redmine's own 401/403 behind Cloudflare", () => {
+  // Shapes taken from a real Redmine 6: 401 has WWW-Authenticate "Redmine API", both are JSON with an empty body.
+  const send = (status: number, headers: Record<string, string>, body = "") => async () => serve((_req, res) => {
+    res.writeHead(status, headers);
+    res.end(body);
+  });
+
+  it("treats a 401 with Redmine's realm as a wrong API key, not as Cloudflare", async () => {
+    const base = await send(401, { "Content-Type": "application/json", "WWW-Authenticate": 'Basic realm="Redmine API"', "CF-Ray": "x", Server: "cloudflare" })();
+    const err = await expectError(new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000 }).get("/users/current.json"));
+    expect(err.message).toContain("REDMINE_API_KEY");
+    expect(err.message).not.toContain("Cloudflare が拒否");
+  });
+
+  it("treats an empty JSON 403 as Redmine's permission error", async () => {
+    const base = await send(403, { "Content-Type": "application/json", "CF-Ray": "x", Server: "cloudflare" })();
+    const err = await expectError(new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000 }).get("/users.json"));
+    expect(err.message).toContain("権限がありません");
+  });
+
+  it("treats a 401 from Cloudflare (no Redmine realm) as Cloudflare, even if it is JSON", async () => {
+    const base = await send(401, { "Content-Type": "application/json", "CF-Ray": "x", Server: "cloudflare" }, '{"error":"unauthorized"}')();
+    const err = await expectError(
+      new RedmineClient({ baseUrl: base, apiKey: KEY, timeoutMs: 5000, extraHeaders: { "CF-Access-Client-Id": "a.access", "CF-Access-Client-Secret": "secret-0123456789" } }).get("/users/current.json"),
+    );
+    expect(err.message).toContain("Cloudflare が拒否");
+    expect(err.message).toContain("サービストークン");
+  });
+});

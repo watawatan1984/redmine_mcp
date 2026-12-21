@@ -202,7 +202,7 @@ export class RedmineClient {
 
     const errors = extractErrors(parsed);
     const errorSuffix = errors.length > 0 ? `: ${errors.join(" / ")}` : "";
-    const cloudflareHint = isJson ? "" : this.cloudflareHint(res);
+    const cloudflareHint = this.cloudflareHint(res, text, parsed, isJson);
 
     if (res.ok) {
       if (!text.trim()) return undefined; // 204 No Content (PUT) or empty 200
@@ -252,10 +252,19 @@ export class RedmineClient {
     }
   }
 
-  /** A 401/403 page from Cloudflare (Access or WAF), not from Redmine. Empty when it is Redmine's own answer. */
-  private cloudflareHint(res: Response): string {
+  /**
+   * A 401/403 from Cloudflare (Access or WAF), not from Redmine. Empty when it is Redmine's own answer.
+   * Behind Cloudflare every response carries cf-ray, Redmine's too, so look at what Redmine itself sends:
+   * its API answers 401 with `WWW-Authenticate: Basic realm="Redmine API"`, and 401/403 as
+   * `application/json` with an empty body or an `errors` list (checked against Redmine 6).
+   */
+  private cloudflareHint(res: Response, text: string, parsed: unknown, isJson: boolean): string {
+    if (res.status !== 401 && res.status !== 403) return "";
     const fromCloudflare = res.headers.has("cf-ray") || /cloudflare/i.test(res.headers.get("server") ?? "");
     if (!fromCloudflare) return "";
+    const redmineRealm = res.status === 401 && /redmine/i.test(res.headers.get("www-authenticate") ?? "");
+    const redmineBody = isJson && (text.trim() === "" || (!!parsed && typeof parsed === "object" && "errors" in parsed));
+    if (redmineRealm || redmineBody) return "";
     if (res.headers.get("cf-mitigated") === "challenge") {
       return "Cloudflare のボット対策 (チャレンジ) で止められています。Cloudflare の WAF やボット対策で、この接続 (サービストークンや送信元) を除外してください。";
     }
